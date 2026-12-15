@@ -4,10 +4,10 @@ CoachApp Crew is a full-stack fitness coach that combines weekly workout trackin
 
 ## What it does
 
-- **Meal crew:** Chef drafts a 7-day plan, then Nutrition, Safety, and Budget critics review it in parallel. The Orchestrator revises and re-checks until all critics pass or the round limit is reached.
+- **Meal crew:** Chef drafts a 7-day plan, then Nutrition, Safety, and Budget critics review it in parallel. With an LLM key the critics are LLM agents; without one they fall back to deterministic reviews. The Orchestrator revises and re-checks until all critics pass or the round limit is reached.
 - **Training crew:** Analyst reads recent workout history, Planner proposes conservative changes, and a Safety Critic clamps excessive jumps and requires a lighter week when pain is reported.
 - **Approval and audit:** Users approve, reject, or edit a proposed meal plan. The crew page replays the full trace.
-- **Tools do the math:** Calories, protein, grocery cost, trends, and allergen/diet checks are deterministic code. LLMs draft and explain; they do not certify safety.
+- **Tools do the math:** Calories, protein, grocery cost, trends, and allergen/diet checks are deterministic code. LLM critics explain and flag, but allergen and diet safety is always decided by the rule-based tools.
 - **Offline first:** Without LLM keys the app uses a deterministic offline crew, so the full workflow still runs.
 - **Live provider failover:** When keys exist, the app tries providers in `LLM_PROVIDER_ORDER`, falling back on quota, timeout, or auth errors.
 
@@ -43,6 +43,8 @@ Open `http://localhost:3000`, register an account, and build a plan from **Meals
 | --- | --- | --- |
 | `DATABASE_URL` | Yes | PostgreSQL connection string |
 | `DAILY_RUN_LIMIT` | No | Agent runs per user per day, default `30` |
+| `MEAL_MAX_DURATION_MS` | No | Live meal-crew time cap per generation, default `45000` |
+| `MEAL_MAX_COST_USD` | No | Live meal-crew cost cap per generation, default `0.15` |
 | `LLM_PROVIDER_ORDER` | No | Failover order, default `anthropic,openai,gemini` |
 | `ANTHROPIC_API_KEY` | No | Enables Anthropic |
 | `OPENAI_API_KEY` | No | Enables OpenAI |
@@ -105,7 +107,7 @@ The meal generation route sets `maxDuration = 60` for Vercel. Internal guards st
 
 - Allergen and diet checks are rule-based and run on the final plan. A plan with a safety failure is withheld rather than displayed.
 - Each user gets 30 agent runs per day by default. Runs count whether they pass, are flagged, or are withheld.
-- Live LLM calls are capped at three critique rounds, 45 seconds, and $0.15 per generation. Usage is logged per run.
+- Live LLM calls (Chef plus the three LLM critics) are capped at three critique rounds and a per-generation time/cost budget (`MEAL_MAX_DURATION_MS`, `MEAL_MAX_COST_USD`, default 45s / $0.15). Usage is logged per run.
 - The app provides general fitness and nutrition information, not medical advice.
 
 ## Project layout

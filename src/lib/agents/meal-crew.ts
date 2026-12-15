@@ -14,17 +14,27 @@ import { checkAllergens } from "@/lib/tools/allergens";
 import { nutritionCritic, nutritionSummary } from "@/lib/tools/nutrition";
 import { budgetCritic } from "@/lib/tools/prices";
 import type { ChefAdapter, ChefDraftInput, ChefReviseInput } from "./chef";
+import type { CriticAdapter, CriticKind } from "./critic";
 import { buildDraft, planSignature, reviseDraft } from "./offline-chef";
 
 export const MAX_ROUNDS = 3;
-export const MAX_DURATION_MS = 45_000;
-export const MAX_COST_USD = 0.15;
+
+function envPositiveNumber(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+export const MAX_DURATION_MS = envPositiveNumber("MEAL_MAX_DURATION_MS", 45_000);
+export const MAX_COST_USD = envPositiveNumber("MEAL_MAX_COST_USD", 0.15);
 
 export type MealCrewOptions = {
   constraints: Constraints;
   foods: Food[];
   templates: MealTemplate[];
   chef?: ChefAdapter;
+  critics?: CriticAdapter;
   seed?: number;
   initialDraft?: DraftPlan;
   maxRounds?: number;
@@ -74,6 +84,46 @@ function failingIssues(reports: CriticReport[]): CriticIssue[] {
   return reports.flatMap((report) => report.issues.filter((issue) => issue.severity === "fail"));
 }
 
+function criticAgentName(kind: CriticKind): AgentName {
+  return kind === "nutrition" ? "Nutrition" : kind === "safety" ? "Safety" : "Budget";
+}
+
+function dedupeIssues(issues: CriticIssue[]): CriticIssue[] {
+  const seen = new Set<string>();
+  const result: CriticIssue[] = [];
+  for (const issue of issues) {
+    const key = `${issue.code}|${issue.severity}|${issue.message}|${issue.day ?? ""}|${issue.slot ?? ""}|${issue.foodId ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(issue);
+  }
+  return result;
+}
+
+function mergeReports(deterministic: CriticReport, live: CriticReport, kind: CriticKind): CriticReport {
+  const summary = live.summary && live.summary !== deterministic.summary
+    ? `${deterministic.summary} ${live.summary}`
+    : deterministic.summary;
+  if (kind === "safety") {
+    return {
+      critic: "safety",
+      pass: deterministic.pass,
+      summary,
+      issues: dedupeIssues([
+        ...deterministic.issues,
+        ...live.issues.map((issue) => ({ ...issue, severity: "warning" as const })),
+      ]),
+    };
+  }
+  return {
+    critic: kind,
+    pass: deterministic.pass && live.pass,
+    summary,
+    issues: dedupeIssues([...deterministic.issues, ...live.issues]),
+  };
+}
+
+
 function describeRevision(before: DraftPlan, after: DraftPlan): string {
   if (planSignature(before) === planSignature(after)) {
     return "no further safe change was possible with the current constraints";
@@ -115,12 +165,15 @@ export async function runMealCrew(options: MealCrewOptions): Promise<MealRunResu
   let usedOffline = true;
   let chef: ChefAdapter | undefined = options.chef;
   let liveActive = Boolean(chef && !chef.usedOffline);
+  const critics: CriticAdapter | undefined = options.critics;
+  let criticsActive = Boolean(critics && !critics.usedOffline);
   let resourceSwitched = false;
 
   const switchToOffline = (round: number, reason: string) => {
     if (resourceSwitched) return;
     resourceSwitched = true;
     liveActive = false;
+    criticsActive = false;
     usedOffline = true;
     provider = "offline";
     model = "template-chef";
@@ -186,22 +239,73 @@ export async function runMealCrew(options: MealCrewOptions): Promise<MealRunResu
       switchToOffline(round, `Resource cap hit (${Math.round(elapsed / 1000)}s / $${costUsd.toFixed(3)}).`);
     }
 
-    const nutrition = nutritionCritic(plan, options.constraints, options.foods);
-    reports = [nutrition];
+    const planForReview: DraftPlan = plan;
+    const deterministicNutrition = nutritionCritic(planForReview, options.constraints, options.foods);
+    const deterministicSafety = checkAllergens(planForReview, options.constraints, options.foods);
+    const deterministicBudget = budgetCritic(planForReview, options.constraints, options.foods);
+    const deterministicReports: CriticReport[] = [deterministicNutrition, deterministicSafety, deterministicBudget];
+
+    let nutrition = deterministicNutrition;
+    let safety = deterministicSafety;
+    let budget = deterministicBudget;
+
+    if (criticsActive && critics) {
+      const liveCritics = critics;
+      const facts = nutritionSummary(planForReview, options.foods, options.constraints);
+      const kinds: CriticKind[] = ["nutrition", "safety", "budget"];
+      const settled = await Promise.allSettled(
+        kinds.map((kind, index) =>
+          liveCritics.review({
+            kind,
+            constraints: options.constraints,
+            foods: options.foods,
+            plan: planForReview,
+            facts: { nutrition: facts, deterministic: deterministicReports[index] },
+          }),
+        ),
+      );
+      settled.forEach((result, index) => {
+        const kind = kinds[index];
+        if (result.status === "fulfilled") {
+          const { report, provider: criticProvider, model: criticModel, usage } = result.value;
+          tokensIn += usage.tokensIn;
+          tokensOut += usage.tokensOut;
+          costUsd += usage.costUsd;
+          const merged = mergeReports(deterministicReports[index], report, kind);
+          if (kind === "nutrition") nutrition = merged;
+          else if (kind === "safety") safety = merged;
+          else budget = merged;
+          emit(
+            criticAgentName(kind),
+            "info",
+            `Live ${kind} critic via ${criticProvider}:${criticModel} ${report.pass ? "passed" : "flagged issues"}.`,
+            round,
+          );
+        } else {
+          emit(
+            criticAgentName(kind),
+            "error",
+            `Live ${kind} critic failed (${result.reason instanceof Error ? result.reason.message : "unknown error"}). Using the deterministic review.`,
+            round,
+          );
+        }
+      });
+      if (liveActive && (Date.now() - startedAt > maxDurationMs || costUsd > maxCostUsd)) {
+        switchToOffline(round, `Resource cap hit (${Math.round((Date.now() - startedAt) / 1000)}s / $${costUsd.toFixed(3)}).`);
+      }
+    }
+
+    reports = [nutrition, safety, budget];
     emit("Nutrition", "critique", nutrition.summary, round, nutrition);
     for (const issue of nutrition.issues.filter((entry) => entry.severity === "fail")) {
       emit("Nutrition", "critique", issue.message, round, issue);
     }
 
-    const safety = checkAllergens(plan, options.constraints, options.foods);
-    reports.push(safety);
     emit("Safety", "critique", safety.summary, round, safety);
     for (const issue of safety.issues.filter((entry) => entry.severity === "fail")) {
       emit("Safety", "critique", issue.message, round, issue);
     }
 
-    const budget = budgetCritic(plan, options.constraints, options.foods);
-    reports.push(budget);
     emit("Budget", "critique", budget.summary, round, budget);
     for (const issue of budget.issues.filter((entry) => entry.severity === "fail")) {
       emit("Budget", "critique", issue.message, round, issue);

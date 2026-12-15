@@ -147,10 +147,13 @@ function median(values: number[]): number {
 async function main() {
   const live = process.argv.includes("--live");
   let chef = undefined;
+  let critics = undefined;
   if (live) {
     const { createLiveChef } = await import("../src/lib/llm/chef");
+    const { createLiveCritics } = await import("../src/lib/llm/critic");
     chef = createLiveChef() ?? undefined;
-    if (!chef) {
+    critics = createLiveCritics() ?? undefined;
+    if (!chef && !critics) {
       console.log("No LLM key configured; --live fell back to the offline crew.");
     }
   }
@@ -184,6 +187,7 @@ async function main() {
       seed,
       initialDraft: initial,
       chef,
+      critics,
     });
     durations.push(crew.durationMs);
     totalCost += crew.costUsd;

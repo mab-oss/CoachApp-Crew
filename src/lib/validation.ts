@@ -50,6 +50,24 @@ export const llmPlanSchema = z.object({
     .max(7),
 });
 
+export const llmCriticSchema = z.object({
+  pass: z.boolean(),
+  summary: z.string().min(1).max(600),
+  issues: z
+    .array(
+      z.object({
+        code: z.string().min(1).max(60),
+        severity: z.enum(["fail", "warning"]),
+        message: z.string().min(1).max(400),
+        day: z.enum(DAYS).optional(),
+        slot: z.enum(MEAL_SLOTS).optional(),
+        foodId: z.string().max(80).optional(),
+      }),
+    )
+    .max(30)
+    .default([]),
+});
+
 export const editablePlanSchema = z.object({
   days: z
     .array(

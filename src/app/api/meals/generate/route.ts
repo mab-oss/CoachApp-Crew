@@ -5,6 +5,7 @@ import { plans, profiles, runs } from "@/lib/db/schema";
 import { getPantry } from "@/lib/db/reference";
 import { runMealCrew } from "@/lib/agents/meal-crew";
 import { createLiveChef } from "@/lib/llm/chef";
+import { createLiveCritics } from "@/lib/llm/critic";
 import { nutritionSummary } from "@/lib/tools/nutrition";
 import { consumeRun, DailyLimitError } from "@/lib/limits";
 import { constraintsSchema } from "@/lib/validation";
@@ -63,11 +64,13 @@ export async function POST(request: Request) {
           });
         const pantry = await getPantry();
         const chef = createLiveChef() ?? undefined;
+        const critics = createLiveCritics() ?? undefined;
         const result = await runMealCrew({
           constraints,
           foods: pantry.foods,
           templates: pantry.templates,
           chef,
+          critics,
           seed: Math.floor(Math.random() * 1_000_000),
           emit: (event: TraceEvent) => send({ type: "trace", event }),
         });
